@@ -179,13 +179,19 @@ class Executor(RealExecutor):
             or (not job.is_shadow and not job.is_run)
             or job.is_template_engine
         ):
-            future = self.pool.submit(
-                self.cached_or_run, job, run_wrapper, *self.job_args_and_prepare(job)
-            )
+            future = self.pool.submit(self.prepare_and_run, job)
         else:
             # run directive jobs are spawned into subprocesses
             future = self.pool.submit(self.cached_or_run, job, self.spawn_job, job)
         return future
+
+    def prepare_and_run(self, job: SingleJobExecutorInterface):
+        # Preparing in the worker thread lets a failed prepare (such as missing
+        # input) reach _callback and fail only this job, as --wait-for-files does
+        # for a remote job, instead of raising out of the scheduler.
+        if self._cancelled:
+            raise concurrent.futures.CancelledError()
+        self.cached_or_run(job, run_wrapper, *self.job_args_and_prepare(job))
 
     def run_group_job(self, job: GroupJobExecutorInterface):
         """Run a pipe or service group job.
