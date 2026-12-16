@@ -158,6 +158,34 @@ class shell:
                 del cls._processes[jobid]
 
     @classmethod
+    def kill_all(cls):
+        """Kill the process tree of every registered job.
+
+        Follows psutil's kill_proc_tree recipe (descendants bottom-up, then the
+        process), so a job's script outlives neither its shell nor the run.
+        """
+        import psutil
+
+        with cls._lock:
+            for proc in cls._processes.values():
+                if proc.poll() is not None:
+                    # reaped already, so its pid may belong to another process
+                    continue
+                try:
+                    parent = psutil.Process(proc.pid)
+                    procs = parent.children(recursive=True)
+                except psutil.NoSuchProcess:
+                    continue
+                procs.reverse()
+                procs.append(parent)
+                for p in procs:
+                    try:
+                        p.kill()
+                    except psutil.NoSuchProcess:
+                        pass
+            cls._processes.clear()
+
+    @classmethod
     def cleanup(cls):
         with cls._lock:
             cls._processes.clear()

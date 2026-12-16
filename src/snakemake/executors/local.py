@@ -291,6 +291,9 @@ class Executor(RealExecutor):
     def cancel(self):
         self._cancelled = True
         self.pool.shutdown(wait=False, cancel_futures=True)
+        # Running jobs are not futures it can cancel, and the interpreter joins
+        # their worker threads before exiting, so end their processes.
+        shell.kill_all()
 
     def _callback(self, job_info: SubmittedJobInfo, future):
         try:

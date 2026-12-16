@@ -407,6 +407,11 @@ class ScriptBase(ABC):
             resources=self.resources,
             threads=self.threads,
             runtime_paths=self.runtime_paths,
+            # Registers the process under the job, so that cancelling the run can
+            # end it; is_shell keeps shell() from logging the command as a run
+            # block's shell call.
+            jobid=self.jobid,
+            is_shell=True,
             **kwargs,
         )
 
