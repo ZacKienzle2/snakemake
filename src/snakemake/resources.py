@@ -62,6 +62,18 @@ if TYPE_CHECKING:
     from snakemake.settings.types import ValidResource
 
 
+@ft.cache
+def _compile_expression(source: str):
+    """Compile a resource expression as eval compiles a string, which first strips
+    leading and trailing spaces and tabs. Each job evaluates the same expressions."""
+    return compile(source.strip(" \t"), "<string>", "eval")
+
+
+def _eval_expression(source: str, globals: Dict[str, Any]):
+    """Evaluate a resource expression as eval(source, globals) does."""
+    return eval(_compile_expression(source), globals)
+
+
 class GroupResources:
     @classmethod
     def basic_layered(
@@ -820,7 +832,7 @@ class Resource:
         # both (e.g. `input`), the one in `args` is used.
         # Eval expression
         try:
-            value = eval(val, namespace)
+            value = _eval_expression(val, namespace)
         # Triggers for string arguments like n1-standard-4
         except (NameError, SyntaxError):
             return val
