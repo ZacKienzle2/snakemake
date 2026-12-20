@@ -1,8 +1,10 @@
 # Many topics, each behind its own checkpoint, so that every finished checkpoint
 # updates a small part of a DAG that grows with the number of topics. Run with
-# --config topics=<n>; the DAG has 5 jobs per topic plus the target.
+# --config topics=<n> parts=<k>; the DAG has 3 + k jobs per topic plus the target,
+# k of them added by the topic's checkpoint.
 
 TOPICS = [f"t{i}" for i in range(int(config.get("topics", 20)))]
+PARTS = " ".join(str(i) for i in range(1, int(config.get("parts", 2)) + 1))
 
 
 def ranked(base):
@@ -28,9 +30,11 @@ checkpoint split:
         "prep/{topic}.txt",
     output:
         "split/{topic}.txt",
+    params:
+        parts=PARTS,
     priority: ranked(1)
     shell:
-        "echo 1 2 > {output}"
+        "echo {params.parts} > {output}"
 
 
 rule part:
