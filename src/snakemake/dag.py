@@ -395,11 +395,11 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             except KeyError:
                 pass
 
-    def update_conda_envs(self):
+    def update_conda_envs(self, jobs: Optional[Iterable[Job]] = None):
         # First deduplicate based on job.conda_env_spec
         env_set = {
             (job.conda_env_spec, job.container_img_url)
-            for job in self.jobs
+            for job in (self.jobs if jobs is None else jobs)
             if job.conda_env_spec
             and (
                 job.is_local
@@ -585,11 +585,11 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             ):
                 env.create(self.workflow.dryrun)
 
-    def update_container_imgs(self):
+    def update_container_imgs(self, jobs: Optional[Iterable[Job]] = None):
         # First deduplicate based on job.conda_env_spec
         img_set = {
             (job.container_img_url, job.is_containerized)
-            for job in self.jobs
+            for job in (self.jobs if jobs is None else jobs)
             if job.container_img_url
         }
 
@@ -1624,10 +1624,10 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         _n_until_ready = self._n_until_ready
 
         incremental = jobs is not None and self._incremental_ready()
+        needrun_before = set() if jobs is None else set(_needrun)
         if jobs is None:
             _needrun.clear()
         else:
-            needrun_before = set(_needrun)
             # finished jobs leave _needrun, as when all jobs are evaluated
             _needrun.difference_update(self._finished)
         if not incremental:
@@ -1676,13 +1676,27 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             # (needrun jobs that were not evaluated again keep their state, their
             # edges have been followed when they were evaluated)
             visited = set(queue)
+            jobs_before = None
             if jobs is not None:
                 visited.update(_needrun.difference(jobs))
+                jobs_before = self._jobs_before_update
             while queue:
                 job = queue.popleft()
                 _needrun.add(job)
 
-                for job_, files in dependencies[job].items():
+                deps = dependencies[job].items()
+                if (
+                    jobs_before is not None
+                    and job in jobs_before
+                    and job in needrun_before
+                ):
+                    # The job followed its edges to the jobs that existed when it
+                    # became needrun, and those edges and files are unchanged. Every
+                    # edge added since leads to a job new in this checkpoint update.
+                    deps = [
+                        (dep, files) for dep, files in deps if dep not in jobs_before
+                    ]
+                for job_, files in deps:
                     if not self.finished(job_):
                         missing_output = [f async for f in job_.missing_output(files)]
                         reason(job_).missing_output.update(missing_output)
@@ -2067,8 +2081,9 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             # that misguide e.g. params functions.
             if used("storage_output"):
                 await self.sanitize_local_storage_copies()
-            self.update_container_imgs()
-            self.update_conda_envs()
+            # the jobs from before the checkpoint update have been collected already
+            self.update_container_imgs(new_jobs)
+            self.update_conda_envs(new_jobs)
             await self.update_needrun(jobs=region)
         self.update_priority(jobs=region)
         if used("pipe"):
