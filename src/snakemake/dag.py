@@ -372,6 +372,10 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                 self._needrun.remove(job)
             except KeyError:
                 pass
+            # a checkpoint update keeps this state for the jobs it does not reach
+            self._ready_jobs.discard(job)
+            self._n_until_ready.pop(job, None)
+            self._checkpoint_jobs.discard(job)
 
             # delete all pointers from dependencies to this job
             self._lost_dependents.update(self._dependencies[job])
@@ -2071,7 +2075,7 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             self.handle_pipes_and_services()
         if used("before_update"):
             self.handle_update_flags()
-        if used("group") or used("pipe"):
+        if used("group"):
             self.update_groups()
         if used("storage_input"):
             self.update_storage_inputs()
@@ -2434,7 +2438,8 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                     or is_flagged(f, "service")
                     or is_flagged(f, "nodelocal")
                 ):
-                    features.add("pipe")
+                    # handle_pipes_and_services gives these jobs a group
+                    features.update(("pipe", "group"))
                 if f.is_storage:
                     features.add("storage_output")
             for f in job.input:
@@ -2629,6 +2634,7 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             self._ready_jobs.remove(job)
         if job in self._n_until_ready:
             del self._n_until_ready[job]
+        self._checkpoint_jobs.discard(job)
         # remove from cache
         for f in job.output:
             try:
