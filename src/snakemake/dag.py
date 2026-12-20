@@ -146,6 +146,8 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         # target
         self._n_jobs = 0
         self._cleanup_roots: Set[Job] = set()
+        # the jobs in the DAG that --prioritize names (see is_prioritized)
+        self._prioritized_jobs: Set[Job] = set()
         self._needrun = set()
         self._checkpoint_jobs = set()
         self._priority = dict()
@@ -420,6 +422,7 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         # delete all dependencies
         del self._dependencies[job]
         self._n_jobs -= 1
+        self._prioritized_jobs.discard(job)
         try:
             # delete all pointers to downstream dependencies
             del self.depending[job]
@@ -1359,6 +1362,8 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         dependencies = self._dependencies[job]
         self._n_jobs += 1
         self._cleanup_roots.add(job)
+        if self.is_prioritized(job):
+            self._prioritized_jobs.add(job)
         potential_dependencies = [
             res
             async for res in self.collect_potential_dependencies(
@@ -1544,8 +1549,15 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                 if not job.has_products(include_logfiles=False):
                     if job.input:
                         if job.rule.norun:
+                            # a file recorded already needs no check; a job evaluated
+                            # again after each checkpoint keeps its reason
+                            recorded = reason.updated_input_run
                             reason.updated_input_run.update(
-                                [f for f in job.input if not await f.exists()]
+                                [
+                                    f
+                                    for f in job.input
+                                    if f not in recorded and not await f.exists()
+                                ]
                             )
                             if not reason.updated_input_run:
                                 reason.unfinished_queue_input = (
@@ -1833,16 +1845,18 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         self._cleanup_roots.update(self.targetjobs)
         self.targetjobs = set(self.until_jobs())
 
+    def is_prioritized(self, job):
+        """Whether --prioritize names the rule or an output file of the job."""
+        return job.rule in self.priorityrules or not self.priorityfiles.isdisjoint(
+            job.output
+        )
+
     def update_priority(self, jobs=None):
         """Update job priorities.
 
         If jobs is given, a needrun job outside of them keeps its priority if it has
         one.
         """
-        prioritized = (
-            lambda job: job.rule in self.priorityrules
-            or not self.priorityfiles.isdisjoint(job.output)
-        )
         if jobs is None:
             update = self.needrun_jobs()
         else:
@@ -1863,7 +1877,11 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         self._needrun_entered.clear()
         for job in self.bfs(
             self._dependencies,
-            *filter(prioritized, self.needrun_jobs()),
+            *(
+                job
+                for job in self._prioritized_jobs
+                if job in self._needrun and not self.finished(job)
+            ),
             stop=self.noneedrun_finished,
         ):
             self._priority[job] = Job.HIGHEST_PRIORITY
@@ -2675,6 +2693,7 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                 self.delete_job(job_)
         del self._dependencies[job]
         self._n_jobs -= 1
+        self._prioritized_jobs.discard(job)
         if job in self._reason:
             del self._reason[job]
         if job in self._needrun:
