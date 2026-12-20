@@ -141,6 +141,11 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             partial(defaultdict, set)
         )
         self.depending = defaultdict(partial(defaultdict, set))
+        # jobs added by update_ and not deleted since, and the jobs that cleanup starts
+        # from: added since the last cleanup, lost a depending job or stopped being a
+        # target
+        self._n_jobs = 0
+        self._cleanup_roots: Set[Job] = set()
         self._needrun = set()
         self._checkpoint_jobs = set()
         self._priority = dict()
@@ -364,36 +369,62 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                                 os.removedirs(io_dir)
 
     def cleanup(self):
+        """Delete the jobs that no target depends on.
+
+        The DAG is acyclic, so such a job that is no target either has no depending
+        job or only depending jobs of the same kind. Deleting the ones without a
+        depending job, and then each job that loses its last depending job, deletes
+        all of them. A job without a depending job was added or lost one since the
+        last cleanup, or stopped being a target, so the deletion starts from these.
+        """
         self.job_cache.clear()
-        final_jobs = set(self.bfs(self._dependencies, *self.targetjobs))
-        todelete = [job for job in self._dependencies if job not in final_jobs]
-        for job in todelete:
-            try:
-                self._needrun.remove(job)
-            except KeyError:
-                pass
-            # a checkpoint update keeps this state for the jobs it does not reach
-            self._ready_jobs.discard(job)
-            self._n_until_ready.pop(job, None)
-            self._checkpoint_jobs.discard(job)
+        if len(self._dependencies) != self._n_jobs:
+            # a lookup added an entry for a job that update_ did not add: walk the DAG
+            final_jobs = set(self.bfs(self._dependencies, *self.targetjobs))
+            for job in [job for job in self._dependencies if job not in final_jobs]:
+                self._cleanup_job(job)
+            self._n_jobs = len(self._dependencies)
+        else:
+            queue = list(self._cleanup_roots)
+            while queue:
+                job = queue.pop()
+                if (
+                    job in self._dependencies
+                    and job not in self.targetjobs
+                    and not self.depending[job]
+                ):
+                    queue.extend(self._dependencies[job])
+                    self._cleanup_job(job)
+        self._cleanup_roots.clear()
 
-            # delete all pointers from dependencies to this job
-            self._lost_dependents.update(self._dependencies[job])
-            for dep in self._dependencies[job]:
-                try:
-                    del self.depending[dep][job]
-                except KeyError:
-                    # In case the pointer has been deleted before or
-                    # never created, we can simply continue.
-                    pass
+    def _cleanup_job(self, job):
+        try:
+            self._needrun.remove(job)
+        except KeyError:
+            pass
+        # a checkpoint update keeps this state for the jobs it does not reach
+        self._ready_jobs.discard(job)
+        self._n_until_ready.pop(job, None)
+        self._checkpoint_jobs.discard(job)
 
-            # delete all dependencies
-            del self._dependencies[job]
+        # delete all pointers from dependencies to this job
+        self._lost_dependents.update(self._dependencies[job])
+        for dep in self._dependencies[job]:
             try:
-                # delete all pointers to downstream dependencies
-                del self.depending[job]
+                del self.depending[dep][job]
             except KeyError:
+                # In case the pointer has been deleted before or
+                # never created, we can simply continue.
                 pass
+
+        # delete all dependencies
+        del self._dependencies[job]
+        self._n_jobs -= 1
+        try:
+            # delete all pointers to downstream dependencies
+            del self.depending[job]
+        except KeyError:
+            pass
 
     def update_conda_envs(self, jobs: Optional[Iterable[Job]] = None):
         # First deduplicate based on job.conda_env_spec
@@ -1326,6 +1357,8 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             known_producers = dict()
         visited.add(job)
         dependencies = self._dependencies[job]
+        self._n_jobs += 1
+        self._cleanup_roots.add(job)
         potential_dependencies = [
             res
             async for res in self.collect_potential_dependencies(
@@ -1797,6 +1830,7 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         """Removes jobs downstream of jobs specified by --omit-from."""
         if not self.untilrules and not self.untilfiles:
             return
+        self._cleanup_roots.update(self.targetjobs)
         self.targetjobs = set(self.until_jobs())
 
     def update_priority(self, jobs=None):
@@ -2633,12 +2667,14 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             del self._dependencies[job_][job]
         del self.depending[job]
         self._lost_dependents.update(self._dependencies[job])
+        self._cleanup_roots.update(self._dependencies[job])
         for job_ in self._dependencies[job]:
             depending = self.depending[job_]
             del depending[job]
             if not depending and recursive:
                 self.delete_job(job_)
         del self._dependencies[job]
+        self._n_jobs -= 1
         if job in self._reason:
             del self._reason[job]
         if job in self._needrun:
