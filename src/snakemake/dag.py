@@ -1640,9 +1640,10 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             for level in self.toposorted(jobs)
         ]
 
+        # the candidates evaluated here usually settle it without a scan of all jobs
         is_all_forced = all(
-            is_forced(job) for job in self.jobs if not self.finished(job)
-        )
+            is_forced(job) for level in candidates for job in level
+        ) and all(is_forced(job) for job in self.jobs if not self.finished(job))
 
         if is_all_forced:
             # all jobs are forced, no need to check for needrun
