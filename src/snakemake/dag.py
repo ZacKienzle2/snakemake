@@ -184,16 +184,17 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         self._checked_needrun_jobs = set()
         self._seen_outputs: Dict[str, Union[Job, GroupJob]] = dict()
         self._evicted_checkpoint_outputs: Set = set()
-        # While a finished checkpoint updates the DAG: the jobs before the update and
-        # the jobs that lost a depending job since (see _checkpoint_update_region).
-        self._jobs_before_update: Optional[Set[Job]] = None
+        # While a finished checkpoint updates the DAG: the jobs added since it started,
+        # in the order they entered the DAG, and the jobs that lost a depending job
+        # since (see _checkpoint_update_region).
+        self._new_jobs: Optional[Dict[Job, None]] = None
         self._lost_dependents: Set[Job] = set()
         # features of jobs in the DAG that some passes of postprocess act on
         # (see _record_job_features)
         self._job_features: Set[str] = set()
-        # During a checkpoint update: the jobs that entered _needrun since the last
-        # update_priority, and the jobs whose readiness update_ready has to determine
-        # again (see update_needrun).
+        # Since the last scoped checkpoint update started: the jobs that entered
+        # _needrun, and the jobs whose readiness update_ready has to determine again
+        # (see update_needrun).
         self._needrun_entered: Set[Job] = set()
         self._ready_candidates: Set[Job] = set()
 
@@ -351,8 +352,10 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
     def checkpoint_jobs(self):
         return self._checkpoint_jobs
 
-    def update_jobids(self):
-        for job in self.jobs:
+    def update_jobids(self, jobs=None):
+        """Number the jobs without an id in the order they entered the DAG, either
+        all jobs or the given ones (in that order)."""
+        for job in self.jobs if jobs is None else jobs:
             if job not in self._jobid:
                 self._jobid[job] = len(self._jobid)
 
@@ -1362,6 +1365,8 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         dependencies = self._dependencies[job]
         self._n_jobs += 1
         self._cleanup_roots.add(job)
+        if self._new_jobs is not None:
+            self._new_jobs[job] = None
         if self.is_prioritized(job):
             self._prioritized_jobs.add(job)
         potential_dependencies = [
@@ -1722,26 +1727,24 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             # (needrun jobs that were not evaluated again keep their state, their
             # edges have been followed when they were evaluated)
             visited = set(queue)
-            jobs_before = None
+            new_jobs = None
             if jobs is not None:
                 visited.update(_needrun.difference(jobs))
-                jobs_before = self._jobs_before_update
+                new_jobs = self._new_jobs
             while queue:
                 job = queue.popleft()
                 _needrun.add(job)
 
                 deps = dependencies[job].items()
                 if (
-                    jobs_before is not None
-                    and job in jobs_before
+                    new_jobs is not None
+                    and job not in new_jobs
                     and job in needrun_before
                 ):
                     # The job followed its edges to the jobs that existed when it
                     # became needrun, and those edges and files are unchanged. Every
                     # edge added since leads to a job new in this checkpoint update.
-                    deps = [
-                        (dep, files) for dep, files in deps if dep not in jobs_before
-                    ]
+                    deps = [(dep, files) for dep, files in deps if dep in new_jobs]
                 for job_, files in deps:
                     if not self.finished(job_):
                         missing_output = [f async for f in job_.missing_output(files)]
@@ -1861,7 +1864,7 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             update = self.needrun_jobs()
         else:
             # every needrun job had a priority after the last call, except the ones
-            # that entered _needrun since
+            # that entered _needrun since (and have none yet)
             update = filterfalse(
                 self.finished,
                 self._needrun.intersection(jobs).union(
@@ -1874,7 +1877,6 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             self._priority[job] = job.rule.expand_priority(
                 job.wildcards_dict, job.input, job.attempt
             )
-        self._needrun_entered.clear()
         for job in self.bfs(
             self._dependencies,
             *(
@@ -2117,8 +2119,8 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         """Postprocess the DAG. This has to be invoked after any change to the
         DAG topology."""
         self.cleanup()
-        self.update_jobids()
         new_jobs = self._checkpoint_update_new_jobs()
+        self.update_jobids(new_jobs)
         region = self._checkpoint_update_region(new_jobs)
         if new_jobs is None:
             self._record_job_features(self.jobs)
@@ -2172,7 +2174,10 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             self.update_ready()
         self._ready_candidates.clear()
 
-        await self.check_jobs()
+        # During a checkpoint update, the jobs that were in the DAG or needrun before
+        # have been checked and processed already.
+        entered = None if new_jobs is None else self._entered_needrun_jobs()
+        await self.check_jobs(needrun_jobs=entered, jobs=new_jobs)
 
         if check_initial:
             assert self.has_unfinished_queue_input_jobs() or (
@@ -2183,18 +2188,26 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             )
 
         for processor in self.dag_processors:
-            processor.process()
+            if new_jobs is None:
+                processor.process()
+            else:
+                processor.process(entered if processor.needrun_only else new_jobs)
 
-    async def check_jobs(self):
+    async def check_jobs(self, needrun_jobs=None, jobs=None):
+        """Check the needrun jobs and all jobs, or the given ones, unless they have
+        been checked before."""
         # first we check all **needrun** jobs whether its output can be made
         for job in filterfalse(
-            self._checked_needrun_jobs.__contains__, self.needrun_jobs()
+            self._checked_needrun_jobs.__contains__,
+            self.needrun_jobs() if needrun_jobs is None else needrun_jobs,
         ):
             await job.check_protected_output()
             self._checked_needrun_jobs.add(job)
 
         # now we check **all* jobs for validity
-        for job in filterfalse(self._checked_jobs.__contains__, self.jobs):
+        for job in filterfalse(
+            self._checked_jobs.__contains__, self.jobs if jobs is None else jobs
+        ):
             job.is_valid()
 
             # here we check if no two rules make the same output
@@ -2400,12 +2413,7 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             )
 
         job_queue: Dict[Job, Set[Job]] = defaultdict(set)
-        # After a finished job, all other jobs have been evaluated before, so only the
-        # part of the DAG that this update changes needs to be evaluated again.
-        # With --until or --omit-from, the target jobs change outside of that part.
-        scoped = jobs is not None and not (
-            self.untilrules or self.untilfiles or self.omitrules or self.omitfiles
-        )
+        scoped = jobs is not None and self._scoped_checkpoint_updates()
         if jobs is None:
             jobs = [
                 job
@@ -2428,14 +2436,14 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
             return False
         logger.info("Updating checkpoint dependencies.")
         if scoped:
-            self._jobs_before_update = set(self.jobs)
+            self._new_jobs = {}
             self._lost_dependents.clear()
             self._needrun_entered.clear()
             self._ready_candidates.clear()
         try:
             await self._update_checkpoint_dependents(job_queue, is_output_present)
         finally:
-            self._jobs_before_update = None
+            self._new_jobs = None
         return True
 
     async def _update_checkpoint_dependents(self, job_queue, is_output_present):
@@ -2526,15 +2534,33 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         queue input can become finished at any time."""
         return self._job_features.isdisjoint(("group", "pipe", "queue_input"))
 
-    def _checkpoint_update_new_jobs(self) -> Optional[Set[Job]]:
-        """Jobs added to the DAG by the running checkpoint update (updated jobs are
-        new objects), or None outside of a scoped update."""
-        if self._jobs_before_update is None:
+    def _scoped_checkpoint_updates(self) -> bool:
+        """Whether a checkpoint update after a finished job evaluates only the part of
+        the DAG it changes, all other jobs having been evaluated before. With --until
+        or --omit-from, the target jobs change outside of that part."""
+        return not (
+            self.untilrules or self.untilfiles or self.omitrules or self.omitfiles
+        )
+
+    def _checkpoint_update_new_jobs(self) -> Optional[Dict[Job, None]]:
+        """Jobs in the DAG that the running checkpoint update added (updated jobs are
+        new objects), in the order they entered it, or None outside of a scoped
+        update."""
+        if self._new_jobs is None:
             return None
-        return self.jobs - self._jobs_before_update
+        return {job: None for job in self._new_jobs if job in self._dependencies}
+
+    def _entered_needrun_jobs(self) -> Set[Job]:
+        """Unfinished jobs that entered _needrun since the last scoped checkpoint
+        update started."""
+        return {
+            job
+            for job in self._needrun.intersection(self._needrun_entered)
+            if not self.finished(job)
+        }
 
     def _checkpoint_update_region(
-        self, new_jobs: Optional[Set[Job]]
+        self, new_jobs: Optional[Dict[Job, None]]
     ) -> Optional[Set[Job]]:
         """Jobs whose needrun state can differ from before the checkpoint update.
 
@@ -3728,8 +3754,12 @@ class DAGProcessorBase:
         self.dag: DAG = dag
         self.processed_jobs: Set[Job] = set()
 
-    def process(self) -> None:
-        for job in self.dag.needrun_jobs() if self.needrun_only else self.dag.jobs:
+    def process(self, jobs: Optional[Iterable[Job]] = None) -> None:
+        """Process the needrun jobs (or all jobs), or the given ones, unless they have
+        been processed before."""
+        if jobs is None:
+            jobs = self.dag.needrun_jobs() if self.needrun_only else self.dag.jobs
+        for job in jobs:
             if job in self.processed_jobs:
                 continue
             self.process_job(job)
