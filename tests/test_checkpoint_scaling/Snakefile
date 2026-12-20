@@ -1,0 +1,60 @@
+# Many topics, each behind its own checkpoint, so that every finished checkpoint
+# updates a small part of a DAG that grows with the number of topics. Run with
+# --config topics=<n>; the DAG has 5 jobs per topic plus the target.
+
+TOPICS = [f"t{i}" for i in range(int(config.get("topics", 20)))]
+
+
+def ranked(base):
+    # a priority function per rule, as workflows ranking their topics use
+    return lambda wildcards: base
+
+
+rule all:
+    input:
+        expand("agg/{topic}.txt", topic=TOPICS),
+
+
+rule prep:
+    output:
+        "prep/{topic}.txt",
+    priority: ranked(0)
+    shell:
+        "echo {wildcards.topic} > {output}"
+
+
+checkpoint split:
+    input:
+        "prep/{topic}.txt",
+    output:
+        "split/{topic}.txt",
+    priority: ranked(1)
+    shell:
+        "echo 1 2 > {output}"
+
+
+rule part:
+    input:
+        "split/{topic}.txt",
+    output:
+        "part/{topic}/{i}.txt",
+    priority: ranked(0)
+    shell:
+        "echo {wildcards.i} > {output}"
+
+
+def parts(wildcards):
+    with checkpoints.split.get(topic=wildcards.topic).output[0].open() as f:
+        return expand(
+            "part/{topic}/{i}.txt", topic=wildcards.topic, i=f.read().split()
+        )
+
+
+rule agg:
+    input:
+        parts,
+    output:
+        "agg/{topic}.txt",
+    priority: ranked(0)
+    shell:
+        "cat {input} > {output}"
