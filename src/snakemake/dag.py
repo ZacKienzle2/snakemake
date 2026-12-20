@@ -180,6 +180,9 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         # the jobs that lost a depending job since (see _checkpoint_update_region).
         self._jobs_before_update: Optional[Set[Job]] = None
         self._lost_dependents: Set[Job] = set()
+        # features of jobs in the DAG that some passes of postprocess act on
+        # (see _record_job_features)
+        self._job_features: Set[str] = set()
 
         self.job_factory = JobFactory()
         self.group_job_factory = GroupJobFactory()
@@ -1994,19 +1997,34 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         self.update_jobids()
         new_jobs = self._checkpoint_update_new_jobs()
         region = self._checkpoint_update_region(new_jobs)
+        self._record_job_features(self.jobs if new_jobs is None else new_jobs)
+        # During a checkpoint update, a pass that acts only on jobs or files with a
+        # feature that no job has had since the last full pass changes nothing.
+        if region is None:
+            used = lambda feature: True
+        else:
+            used = self._job_features.__contains__
         if update_needrun:
             # cleanup local storage copies of files that will be created by jobs
             # this is important to ensure that there are no outdated local copies
             # that misguide e.g. params functions.
-            await self.sanitize_local_storage_copies()
+            if used("storage_output"):
+                await self.sanitize_local_storage_copies()
             self.update_container_imgs()
             self.update_conda_envs()
             await self.update_needrun(jobs=region)
         self.update_priority(jobs=region)
-        self.handle_pipes_and_services()
-        self.handle_update_flags()
-        self.update_groups()
-        self.update_storage_inputs()
+        if used("pipe"):
+            self.handle_pipes_and_services()
+        if used("before_update"):
+            self.handle_update_flags()
+        if used("group") or used("pipe"):
+            self.update_groups()
+        if used("storage_input"):
+            self.update_storage_inputs()
+        else:
+            # lookups of the defaultdict may have added empty entries since
+            self._storage_input_jobs.clear()
 
         if update_incomplete_input_expand_jobs:
             # During a checkpoint update, only the new jobs can wait for a group id:
@@ -2345,6 +2363,28 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         self.set_until_jobs()
         self.delete_omitfrom_jobs()
         await self.postprocess_after_update()
+
+    def _record_job_features(self, jobs: Iterable[Job]) -> None:
+        """Record which features that only some passes of postprocess act on the
+        given jobs have. A recorded feature stays recorded."""
+        features = self._job_features
+        for job in jobs:
+            for f in job.output:
+                if (
+                    is_flagged(f, "pipe")
+                    or is_flagged(f, "service")
+                    or is_flagged(f, "nodelocal")
+                ):
+                    features.add("pipe")
+                if f.is_storage:
+                    features.add("storage_output")
+            for f in job.input:
+                if is_flagged(f, "before_update"):
+                    features.add("before_update")
+                if f.is_storage:
+                    features.add("storage_input")
+            if job.group is not None:
+                features.add("group")
 
     def _checkpoint_update_new_jobs(self) -> Optional[Set[Job]]:
         """Jobs added to the DAG by the running checkpoint update (updated jobs are
