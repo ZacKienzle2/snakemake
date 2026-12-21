@@ -591,9 +591,11 @@ class JobScheduler(JobSchedulerExecutorInterface):
             self.failed.add(job)
 
     def exit_gracefully(self, *args):
-        with self._lock:
-            self._user_kill = "graceful"
-        self._open_jobs.release()
+        # The SIGTERM handler runs in the main thread between two bytecodes, which may
+        # be inside `with self._lock` in schedule(), and the signal module's documentation
+        # warns that a lock used within a handler can deadlock. A plain assignment needs
+        # no lock, and the scheduler reads it once a running job finishes.
+        self._user_kill = "graceful"
 
     def job_selector(self, jobs):
         for job in jobs:
