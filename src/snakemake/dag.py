@@ -2538,11 +2538,11 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
 
     def _scoped_checkpoint_updates(self) -> bool:
         """Whether a checkpoint update after a finished job evaluates only the part of
-        the DAG it changes, all other jobs having been evaluated before. With --until
-        or --omit-from, the target jobs change outside of that part."""
-        return not (
-            self.untilrules or self.untilfiles or self.omitrules or self.omitfiles
-        )
+        the DAG it changes, all other jobs having been evaluated before. With --until,
+        the target jobs change outside of that part. With --omit-from, the jobs that
+        become targets are dependencies of deleted jobs, which _lost_dependents puts
+        in that part."""
+        return not (self.untilrules or self.untilfiles)
 
     def _checkpoint_update_new_jobs(self) -> Optional[Dict[Job, None]]:
         """Jobs in the DAG that the running checkpoint update added (updated jobs are
