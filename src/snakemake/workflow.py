@@ -6,6 +6,7 @@ __license__ = "MIT"
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
+import gc
 import re
 import os
 import subprocess
@@ -1291,8 +1292,18 @@ class Workflow(WorkflowExecutorInterface):
 
     def _build_dag(self):
         logger.info("Building DAG of jobs...")
-        self.async_run(self.dag.init())
-        self.async_run(self.dag.update_checkpoint_dependencies())
+        # The jobs stay until the end of the run. A garbage collection while they are
+        # made scans those made so far and frees next to nothing.
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            self.async_run(self.dag.init())
+            self.async_run(self.dag.update_checkpoint_dependencies())
+        finally:
+            if collecting:
+                gc.enable()
+        # later collections leave these jobs out
+        gc.freeze()
 
         self.log_rulegraph()
 
