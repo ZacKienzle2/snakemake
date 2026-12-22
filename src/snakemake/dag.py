@@ -2158,8 +2158,12 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         if update_incomplete_input_expand_jobs:
             # During a checkpoint update, only the new jobs can wait for a group id:
             # the others got theirs before. Jobs waiting for a checkpoint are
-            # expanded by update_checkpoint_dependencies once it has finished.
-            updated = await self.update_incomplete_input_expand_jobs(jobs=new_jobs)
+            # expanded by update_checkpoint_dependencies once it has finished, or here
+            # if its output counts as created for another reason.
+            waiting = None
+            if new_jobs is not None:
+                waiting = [*new_jobs, *self._waiting_for_created(new_jobs)]
+            updated = await self.update_incomplete_input_expand_jobs(jobs=waiting)
             if updated:
                 # run a second pass, some jobs have been updated
                 # with potentially new input files that have depended
@@ -2543,6 +2547,22 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         become targets are dependencies of deleted jobs, which _lost_dependents puts
         in that part."""
         return not (self.untilrules or self.untilfiles)
+
+    def _waiting_for_created(self, new_jobs: Dict[Job, None]) -> List[Job]:
+        """Jobs from before the running checkpoint update whose input function asked
+        for a checkpoint output that counts as created by now. The output of a
+        checkpoint that does not run in this workflow run starts to count once
+        another job asks for it, or in the update after its removal from the DAG."""
+        created = self.workflow.checkpoints.created_output
+        return [
+            job
+            for job in self.jobs
+            if job.incomplete_input_expand
+            and job not in new_jobs
+            and any(
+                is_flagged(f, "checkpoint_target") and f in created for f in job.input
+            )
+        ]
 
     def _checkpoint_update_new_jobs(self) -> Optional[Dict[Job, None]]:
         """Jobs in the DAG that the running checkpoint update added (updated jobs are
